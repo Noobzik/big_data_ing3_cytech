@@ -1,87 +1,232 @@
 services:
-  namenode:
-    image: apache/hadoop:3.4.0
-    container_name: namenode
-    user: root
+  spark-master:
+    build: ./docker
+    container_name: spark-master
     environment:
-      - HADOOP_HOME=/opt/hadoop
+      - SPARK_MODE=master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+      - SPARK_MASTER_URL=spark://spark-master:7077
     ports:
-      - "9870:9870"
-      - "8020:8020"
-    command: ["/bin/bash", "/start-hdfs.sh"]
-    volumes:
-      - ./hadoop_namenode:/opt/hadoop/data/nameNode
-      - ./hadoop_config:/opt/hadoop/etc/hadoop
-      - ./shared:/shared
-      - ./start-hdfs.sh:/start-hdfs.sh
+      - "8081:8080" # Web UI
+      - "7077:7077" # Spark master port
     networks:
-      hdfs_network:
-        ipv4_address: 172.20.0.2
+      - spark-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  datanode:
-    image: apache/hadoop:3.4.0
-    container_name: datanode1
+  spark-worker-1:
+    build: ./docker
+    container_name: spark-worker-1
+    depends_on:
+      - spark-master
     environment:
-      - HADOOP_HOME=/opt/hadoop
-    command: ["/bin/bash", "/init-datanode.sh"]
-    ports:
-      - "9864:9864"
-    volumes:
-      - ./hadoop_datanode1:/opt/hadoop/data/dataNode
-      - ./hadoop_config:/opt/hadoop/etc/hadoop
-      - ./shared:/shared
-      - ./init-datanode.sh:/init-datanode.sh
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_MEMORY=2G
+      - SPARK_WORKER_CORES=2
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    deploy:
+      resources:
+        limits:
+          memory: 2G
     networks:
-      hdfs_network:
-        ipv4_address: 172.20.0.3
+      - spark-network
+
+  spark-worker-2:
+    build: ./docker
+    container_name: spark-worker-2
+    depends_on:
+      - spark-master
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_MEMORY=2G
+      - SPARK_WORKER_CORES=2
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    networks:
+      - spark-network
+
+  # MinIO (S3-compatible storage)
+  minio:
+    hostname: minio
+    container_name: minio
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    ports:
+      - '9000:9000'  # API port
+      - '9001:9001'  # Web console port
+    volumes:
+      - ./minio-data:/data
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    command: server /data --console-address ":9001"
+    networks:
+      - spark-network
+
+  # PostgreSQL Database for Data Warehouse
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: taxi
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./postgres-data:/var/lib/postgresql/data
+      - ./ex03_sql_table_creation:/docker-entrypoint-initdb.d
+    networks:
+      - spark-network
+
+  # Metabase for Data Visualization
+  metabase:
+    image: metabase/metabase:latest
+    container_name: metabase
+    restart: always
+    ports:
+      - "3000:3000"
+    depends_on:
+      - postgres
+    volumes:
+      - ./metabase-data:/metabase-data
+    networks:
+      - spark-network
+
+  # ML Prediction Service (Exercise 5) - Streamlit Interface
+  ml-service:
+    image: python:3.11-slim
+    container_name: ml-service
+    working_dir: /app
+    volumes:
+      - ./ex05_ml_prediction_service:/app
+    ports:
+      - "8501:8501"
+    environment:
+      - PYTHONUNBUFFERED=1
+    command: >
+      bash -c "
+      if [ ! -f models/taxi_fare_model.joblib ]; then
+        echo '⚠️  Model not found! Please run training first:';
+        echo '   cd ex05_ml_prediction_service';
+        echo '   source .venv/bin/activate';
+        echo '   cd src && python preprocessing.py && python train.py';
+        sleep infinity;
+      else
+        pip install -q uv &&
+        uv pip install --system pandas scikit-learn pyarrow s3fs joblib streamlit &&
+        cd src &&
+        streamlit run app.py --server.port 8501 --server.address 0.0.0.0;
+      fi
+      "
+    networks:
+      - spark-network
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: '2.0'
+        reservations:
+          memory: 2G
+    restart: unless-stopped
+    depends_on:
+      - minio
+      - postgres
+
+  # ================================================================
+  # EXERCISE 6: Airflow Orchestration
+  # ================================================================
   
-  resourcemanager:
-    image: apache/hadoop:3.4.0
-    container_name: resourcemanager
-    hostname: resourcemanager
+  # Airflow Metadata Database
+  airflow-postgres:
+    image: postgres:13
+    container_name: airflow-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-postgres-data:/var/lib/postgresql/data
+    networks:
+      - spark-network
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 5
+
+  # Airflow Web Interface
+  airflow-webserver:
+    build: ./ex06_airflow
+    image: custom-airflow:2.8.1
+    container_name: airflow-webserver
     user: root
-    environment:
-      - HADOOP_HOME=/opt/hadoop
-    ports:
-      - "8088:8088"  # ResourceManager Web UI
-      - "8030:8030"  # ResourceManager Scheduler
-      - "8031:8031"  # ResourceManager Resource Tracker
-      - "8032:8032"  # ResourceManager Application Manager
-    command: ["/bin/bash", "/start-yarn.sh"]
-    volumes:
-      - ./hadoop_config:/opt/hadoop/etc/hadoop
-      - ./shared:/shared
-      - ./start-yarn.sh:/start-yarn.sh
-    networks:
-      hdfs_network:
-        ipv4_address: 172.20.0.4
     depends_on:
-      - namenode
-
-
-  nodemanager:
-    image: apache/hadoop:3.4.0
-    container_name: nodemanager1
-    hostname: nodemanager1
+      - airflow-postgres
     environment:
-      - HADOOP_HOME=/opt/hadoop
-    ports:
-      - "8042:8042"  # NodeManager Web UI
-    command: ["/bin/bash", "/start-nodemanager.sh"]
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres/airflow
+      AIRFLOW__CORE__FERNET_KEY: ''
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: airflow
+      _AIRFLOW_WWW_USER_PASSWORD: airflow
     volumes:
-      - ./hadoop_nodemanager1:/opt/hadoop/data/nodeManager
-      - ./hadoop_config:/opt/hadoop/etc/hadoop
-      - ./shared:/shared
-      - ./start-nodemanager.sh:/start-nodemanager.sh
+      - ./ex06_airflow/dags:/opt/airflow/dags
+      - ./ex06_airflow/logs:/opt/airflow/logs
+      - ./ex06_airflow/plugins:/opt/airflow/plugins
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /home/haroun/Projects/projet_big_data_cytech_25:/app
+    ports:
+      - "8080:8080"
+    command: webserver
     networks:
-      hdfs_network:
-        ipv4_address: 172.20.0.5
+      - spark-network
+
+  # Airflow Task Scheduler
+  airflow-scheduler:
+    build: ./ex06_airflow
+    image: custom-airflow:2.8.1
+    container_name: airflow-scheduler
+    user: root
     depends_on:
-      - resourcemanager
+      - airflow-webserver
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres/airflow
+      AIRFLOW__CORE__FERNET_KEY: ''
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    volumes:
+      - ./ex06_airflow/dags:/opt/airflow/dags
+      - ./ex06_airflow/logs:/opt/airflow/logs
+      - ./ex06_airflow/plugins:/opt/airflow/plugins
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /home/haroun/Projects/projet_big_data_cytech_25:/app
+    command: scheduler
+    networks:
+      - spark-network
 
 networks:
-  hdfs_network:
-    ipam:
-      driver: default
-      config:
-        - subnet: 172.20.0.0/16
+  spark-network:
+    driver: bridge
+
+volumes:
+  airflow-postgres-data:
